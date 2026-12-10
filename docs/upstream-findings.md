@@ -2025,12 +2025,16 @@ hit was outside the buffer: 6,001 features of 2 kB matched by a range cost
 file, but 21 scattered matches holding 44 kB still fetched 23 MB of a 47 MB
 file.
 
-**Reproduction:** `http_reader::paging_tests::scattered_matches_fetch_only_their_features`
-and `neighbouring_matches_share_requests` count the bytes and requests of the
+**Reproduction:** `http_reader::paging_tests::scattered_matches_fetch_only_their_features`,
+`a_feature_longer_than_the_guess_is_completed` and
+`neighbouring_matches_share_requests` count the bytes and requests of the
 mock range client after the index search.
 
 **Fix:** `SelectAttr` groups hits that start within 256 KiB of one another,
 the threshold of the bounding-box path, and reads a group through one buffer
 from its first start to its last. The index does not record a feature's
-length, so the last feature of a group, and a hit on its own, is read as its
-four-byte length and then its body: two requests for exactly its bytes.
+length, so the request that reaches the last feature of a group, or a hit on
+its own, also asks for a guess at that feature's length: twice the mean of the
+features the selection has read, 16 KiB before the first. A feature no longer
+than the guess costs one request; a longer one is completed with exactly the
+bytes it lacks.

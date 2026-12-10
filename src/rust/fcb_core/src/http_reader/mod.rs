@@ -43,6 +43,9 @@ const DEFAULT_HTTP_FETCH_SIZE: usize = 1_048_576; // 1MB
 /// Selected features closer together than this are fetched in one request,
 /// the bytes between them included.
 const COMBINE_REQUEST_THRESHOLD: usize = 256 * 1024;
+/// How many bytes to ask for when a selected feature's length is not known
+/// and no feature of the selection has been read yet.
+const FIRST_FEATURE_SIZE_GUESS: usize = 16 * 1024;
 
 /// FlatCityBuf dataset HTTP reader
 pub struct HttpFcbReader<T: AsyncHttpRangeClient + Send + Sync> {
@@ -755,14 +758,18 @@ impl FeatureBatch {
 /// The features an attribute query selected, in file order.
 ///
 /// The attribute index gives where each feature starts and not how long it
-/// is, so a feature is read as its four-byte length and then its body.
-/// Features that start within the combine threshold of one another form a
-/// batch, read through one buffer that spans from the first start to the
-/// last; a feature farther away gets a request of its own, for its own
-/// bytes.
+/// is. Features that start within the combine threshold of one another form
+/// a batch, read through one buffer that spans from the first start to the
+/// last. The request that reaches a batch's last feature, which for a feature
+/// on its own is the only one, asks for a guess at that feature's length as
+/// well, so that a feature no longer than the guess costs no request of its
+/// own. A longer one is completed with exactly the bytes it lacks.
 struct SelectAttr {
     /// Batches of feature starts, the next one to read last.
     batches: Vec<VecDeque<usize>>,
+    /// The bytes and the number of the features read so far.
+    read_bytes: usize,
+    read_count: usize,
 }
 
 impl SelectAttr {
@@ -782,14 +789,29 @@ impl SelectAttr {
             }
         }
         batches.reverse();
-        Self { batches }
+        Self {
+            batches,
+            read_bytes: 0,
+            read_count: 0,
+        }
+    }
+
+    /// A guess at the length of a feature not read yet: twice the mean of
+    /// those this selection has read, and never more than the bytes a
+    /// combined request may waste between two features.
+    fn feature_size_guess(&self) -> usize {
+        if self.read_count == 0 {
+            return FIRST_FEATURE_SIZE_GUESS;
+        }
+        (2 * self.read_bytes / self.read_count).min(COMBINE_REQUEST_THRESHOLD)
     }
 
     async fn next_buffer<T: AsyncHttpRangeClient>(
         &mut self,
         client: &mut AsyncBufferedHttpRangeClient<T>,
     ) -> Result<Option<Bytes>> {
-        let start = loop {
+        let guess = self.feature_size_guess();
+        let (start, is_last_of_batch) = loop {
             let Some(batch) = self.batches.last_mut() else {
                 return Ok(None);
             };
@@ -797,15 +819,22 @@ impl SelectAttr {
                 self.batches.pop();
                 continue;
             };
-            // Up to the length of the batch's last feature, which is not
-            // known before it is read.
-            client.set_min_req_size((last - first + 4).min(DEFAULT_HTTP_FETCH_SIZE));
+            // To the batch's last start, and past it by the guess at that
+            // feature's length.
+            client.set_min_req_size((last - first + 4 + guess).min(DEFAULT_HTTP_FETCH_SIZE));
             batch.pop_front();
-            break first;
+            break (first, batch.is_empty());
         };
         let mut feature_buffer = BytesMut::from(client.get_range(start, 4).await?);
         let feature_size = LittleEndian::read_u32(&feature_buffer) as usize;
+        if is_last_of_batch {
+            // Nothing after this feature is wanted: if the guess fell short,
+            // ask for the rest of the feature and no more.
+            client.set_min_req_size(0);
+        }
         feature_buffer.put(client.get_range(start + 4, feature_size).await?);
+        self.read_bytes += feature_buffer.len();
+        self.read_count += 1;
         Ok(Some(feature_buffer.freeze()))
     }
 }
@@ -1331,7 +1360,10 @@ mod paging_tests {
 
         let (reader, stats) = HttpFcbReader::mock_from_file(path).await?;
         let mut iter = reader.select_attr_query(&query).await?;
-        let index_bytes = stats.read().unwrap().bytes_requested;
+        let (index_requests, index_bytes) = {
+            let stats = stats.read().unwrap();
+            (stats.request_count, stats.bytes_requested)
+        };
         let mut feature_bytes = 0;
         let mut found = Vec::new();
         while let Some(feature) = iter.next().await? {
@@ -1339,8 +1371,34 @@ mod paging_tests {
             found.push(feature.cj_feature()?.id);
         }
         assert_eq!(found, expected);
-        let fetched = stats.read().unwrap().bytes_requested - index_bytes;
-        assert_eq!(fetched, feature_bytes);
+        let stats = stats.read().unwrap();
+        // One request for each: the guess at a feature's length covers it.
+        assert_eq!(stats.request_count - index_requests, 8);
+        let fetched = stats.bytes_requested - index_bytes;
+        assert!(fetched >= feature_bytes);
+        assert!(fetched <= feature_bytes + 8 * FIRST_FEATURE_SIZE_GUESS as u64);
+        Ok(())
+    }
+
+    /// A feature longer than the guess is completed with exactly the bytes
+    /// it lacks.
+    #[tokio::test]
+    async fn a_feature_longer_than_the_guess_is_completed() -> Result<()> {
+        let file = dataset_scattered(200, 0, 1, 3 * FIRST_FEATURE_SIZE_GUESS, 1);
+        let path = file.path().to_str().unwrap();
+        let query = vec![height(Operator::Eq, 100.0)];
+        let (reader, stats) = HttpFcbReader::mock_from_file(path).await?;
+        let mut iter = reader.select_attr_query(&query).await?;
+        let (index_requests, index_bytes) = {
+            let stats = stats.read().unwrap();
+            (stats.request_count, stats.bytes_requested)
+        };
+        let feature = iter.next().await?.expect("one match");
+        let feature_bytes = feature.features_buf.len() as u64;
+        assert!(iter.next().await?.is_none());
+        let stats = stats.read().unwrap();
+        assert_eq!(stats.request_count - index_requests, 2);
+        assert_eq!(stats.bytes_requested - index_bytes, feature_bytes);
         Ok(())
     }
 
@@ -1369,8 +1427,14 @@ mod paging_tests {
         }
         assert_eq!(found, expected);
         let stats = stats.read().unwrap();
-        assert_eq!(stats.request_count - index_requests, 2);
-        assert_eq!(stats.bytes_requested - index_bytes, feature_bytes);
+        // The run spans more than one request of the largest size, and the
+        // bytes between the matches come with it; nothing is read twice.
+        let (first, last) = (found.first().unwrap(), found.last().unwrap());
+        assert_ne!(first, last);
+        assert!(stats.request_count - index_requests <= 2);
+        let fetched = stats.bytes_requested - index_bytes;
+        assert!(fetched >= feature_bytes);
+        assert!(fetched <= 2 * feature_bytes + COMBINE_REQUEST_THRESHOLD as u64);
         Ok(())
     }
 
