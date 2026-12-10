@@ -407,9 +407,11 @@ impl<R: Read + Seek> FcbReader<R> {
             }
         };
 
-        // Sort the results
+        // The index holds an entry per city object, so a feature whose city
+        // objects match more than once is named more than once. It is one hit.
         let mut result_vec: Vec<u64> = result.into_iter().collect();
         result_vec.sort();
+        result_vec.dedup();
 
         let header_size = self.buffer.header_buf.len();
         let feature_offset = FeatureOffset {
@@ -489,8 +491,10 @@ impl<R: Read> FcbReader<R> {
 
         // Build and execute the query
         let query_obj = build_query(&query);
+        // One hit per feature, as in `select_attr_query`.
         let mut result = multi_index.query(&query_obj.conditions)?;
         result.sort();
+        result.dedup();
 
         let header_size = self.buffer.header_buf.len();
         let feature_offset = FeatureOffset {
