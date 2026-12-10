@@ -40,6 +40,9 @@ mod mock_http_range_client;
 // The largest request we'll speculatively make.
 // If a single huge feature requires, we'll necessarily exceed this limit.
 const DEFAULT_HTTP_FETCH_SIZE: usize = 1_048_576; // 1MB
+/// Selected features closer together than this are fetched in one request,
+/// the bytes between them included.
+const COMBINE_REQUEST_THRESHOLD: usize = 256 * 1024;
 
 /// FlatCityBuf dataset HTTP reader
 pub struct HttpFcbReader<T: AsyncHttpRangeClient + Send + Sync> {
@@ -252,7 +255,7 @@ impl<T: AsyncHttpRangeClient + Send + Sync> HttpFcbReader<T> {
         let header_len = self.header_len();
 
         // request up to this many extra bytes if it means we can eliminate an extra request
-        let combine_request_threshold = 256 * 1024;
+        let combine_request_threshold = COMBINE_REQUEST_THRESHOLD;
         let attr_index_size = self.attr_index_size() as usize;
         let list = PackedRTree::http_stream_search(
             &mut self.client,
@@ -370,21 +373,15 @@ impl<T: AsyncHttpRangeClient + Send + Sync> HttpFcbReader<T> {
             Vec::new()
         };
 
-        let http_ranges: Vec<HttpRange> = paged_iter
-            .into_iter()
-            .map(|item| match item.range {
-                AttrHttpRange::Range(range) => HttpRange::Range(range.start..range.end),
-                AttrHttpRange::RangeFrom(range) => HttpRange::RangeFrom(range.start..),
-            })
-            .collect();
+        let feature_starts = paged_iter.into_iter().map(|item| item.range.start());
 
         Ok(AsyncFeatureIter {
             client: self.client,
             fbs: self.fbs,
-            selection: FeatureSelection::SelectAttr(SelectAttr {
-                ranges: http_ranges,
-                range_pos: 0,
-            }),
+            selection: FeatureSelection::SelectAttr(SelectAttr::new(
+                feature_starts,
+                COMBINE_REQUEST_THRESHOLD,
+            )),
             count: total_count,
         })
     }
@@ -755,24 +752,60 @@ impl FeatureBatch {
     }
 }
 
+/// The features an attribute query selected, in file order.
+///
+/// The attribute index gives where each feature starts and not how long it
+/// is, so a feature is read as its four-byte length and then its body.
+/// Features that start within the combine threshold of one another form a
+/// batch, read through one buffer that spans from the first start to the
+/// last; a feature farther away gets a request of its own, for its own
+/// bytes.
 struct SelectAttr {
-    // TODO: change this implementation so it can batch features
-    ranges: Vec<HttpRange>,
-    range_pos: usize,
+    /// Batches of feature starts, the next one to read last.
+    batches: Vec<VecDeque<usize>>,
 }
 
 impl SelectAttr {
+    /// `feature_starts` are ascending byte offsets in the file.
+    fn new(feature_starts: impl Iterator<Item = usize>, combine_request_threshold: usize) -> Self {
+        let mut batches: Vec<VecDeque<usize>> = Vec::new();
+        for start in feature_starts {
+            match batches.last_mut() {
+                Some(batch)
+                    if batch
+                        .back()
+                        .is_some_and(|prev| start - prev < combine_request_threshold) =>
+                {
+                    batch.push_back(start)
+                }
+                _ => batches.push(VecDeque::from([start])),
+            }
+        }
+        batches.reverse();
+        Self { batches }
+    }
+
     async fn next_buffer<T: AsyncHttpRangeClient>(
         &mut self,
         client: &mut AsyncBufferedHttpRangeClient<T>,
     ) -> Result<Option<Bytes>> {
-        let Some(range) = self.ranges.get(self.range_pos) else {
-            return Ok(None);
+        let start = loop {
+            let Some(batch) = self.batches.last_mut() else {
+                return Ok(None);
+            };
+            let (Some(&first), Some(&last)) = (batch.front(), batch.back()) else {
+                self.batches.pop();
+                continue;
+            };
+            // Up to the length of the batch's last feature, which is not
+            // known before it is read.
+            client.set_min_req_size((last - first + 4).min(DEFAULT_HTTP_FETCH_SIZE));
+            batch.pop_front();
+            break first;
         };
-        let mut feature_buffer = BytesMut::from(client.get_range(range.start(), 4).await?);
+        let mut feature_buffer = BytesMut::from(client.get_range(start, 4).await?);
         let feature_size = LittleEndian::read_u32(&feature_buffer) as usize;
-        feature_buffer.put(client.get_range(range.start() + 4, feature_size).await?);
-        self.range_pos += 1;
+        feature_buffer.put(client.get_range(start + 4, feature_size).await?);
         Ok(Some(feature_buffer.freeze()))
     }
 }
@@ -1052,8 +1085,8 @@ mod paging_tests {
     use crate::header_writer::HeaderWriterOptions;
     use crate::http_reader::mock_http_range_client::MockHttpRangeClient;
     use crate::{
-        read_cityjson_from_reader, CJType, CJTypeKind, FcbReader, FcbWriter, Float, KeyType,
-        Operator,
+        read_cityjson_from_reader, AttrQuery, CJType, CJTypeKind, FcbReader, FcbWriter, Float,
+        KeyType, Operator,
     };
     use std::io::{BufReader, Cursor};
     use std::path::PathBuf;
@@ -1133,6 +1166,211 @@ mod paging_tests {
             assert_eq!(iter.features_count(), Some(expected));
             assert_eq!(ids(&mut iter).await?, local_ids);
         }
+        Ok(())
+    }
+
+    /// `count` features of `objects` city objects each. Every city object
+    /// carries `height`, 1 in the first `shared` features and elsewhere
+    /// `(i * stride) % count + 2`, and a string of `pad` bytes to give the
+    /// feature a realistic size.
+    fn dataset_scattered(
+        count: usize,
+        shared: usize,
+        objects: usize,
+        pad: usize,
+        stride: usize,
+    ) -> tempfile::NamedTempFile {
+        let mut input = String::from(
+            r#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1.0,1.0,1.0],"translate":[0.0,0.0,0.0]},"CityObjects":{},"vertices":[]}"#,
+        );
+        input.push('\n');
+        let padding = "x".repeat(pad);
+        for i in 0..count {
+            let height = if i < shared {
+                1.0
+            } else {
+                ((i * stride) % count) as f64 + 2.0
+            };
+            let city_objects = (0..objects)
+                .map(|o| {
+                    format!(
+                        r#""f{i}-{o}":{{"type":"Building","attributes":{{"height":{height:?},"pad":"{padding}"}},"geometry":[{{"type":"MultiPoint","lod":"1","boundaries":[0]}}]}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            input.push_str(&format!(
+                r#"{{"type":"CityJSONFeature","id":"f{i}-0","CityObjects":{{{city_objects}}},"vertices":[[{i},{i},0]]}}"#
+            ));
+            input.push('\n');
+        }
+        let CJType::Seq(seq) =
+            read_cityjson_from_reader(BufReader::new(Cursor::new(input)), CJTypeKind::Seq).unwrap()
+        else {
+            panic!("a CityJSONSeq input")
+        };
+        let mut schema = AttributeSchema::new();
+        for co in seq.features.iter().flat_map(|f| f.city_objects.values()) {
+            schema.add_attributes(co.attributes.as_ref().unwrap());
+        }
+        let mut writer = FcbWriter::new(
+            seq.cj,
+            Some(HeaderWriterOptions {
+                feature_count: count as u64,
+                attribute_indices: Some(vec![("height".into(), None)]),
+                ..Default::default()
+            }),
+            Some(schema),
+            None,
+        )
+        .unwrap();
+        for feature in &seq.features {
+            writer.add_feature(feature).unwrap();
+        }
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writer.write(file.as_file_mut()).unwrap();
+        file
+    }
+
+    fn local_ids(path: &str, query: &AttrQuery) -> Result<Vec<String>> {
+        let mut local = FcbReader::open(BufReader::new(std::fs::File::open(path)?))?
+            .select_attr_query(query.clone())?;
+        let mut ids = Vec::new();
+        while let Some(feature) = local.next()? {
+            ids.push(feature.cur_cj_feature()?.id);
+        }
+        Ok(ids)
+    }
+
+    fn height(operator: Operator, value: f64) -> (String, Operator, KeyType) {
+        (
+            "height".to_string(),
+            operator,
+            KeyType::Float64(Float(value)),
+        )
+    }
+
+    /// A range that spans a key shared by more features than fit the
+    /// speculative payload fetch yields that key's features and the others
+    /// in the range.
+    #[tokio::test]
+    async fn a_range_spanning_a_heavy_key_is_read_whole() -> Result<()> {
+        let file = dataset(6000, 5000);
+        let path = file.path().to_str().unwrap();
+        // Heights are 1 for the first 5,000 features and `i + 2` after them.
+        let query = vec![height(Operator::Ge, 0.5), height(Operator::Le, 5501.5)];
+        let expected = local_ids(path, &query)?;
+        assert_eq!(expected.len(), 5500);
+
+        let (reader, _stats) = HttpFcbReader::mock_from_file(path).await?;
+        let mut iter = reader.select_attr_query(&query).await?;
+        assert_eq!(iter.features_count(), Some(5500));
+        assert_eq!(ids(&mut iter).await?, expected);
+        Ok(())
+    }
+
+    /// The index holds an entry per city object, so a feature whose city
+    /// objects all match is named several times. It is one hit, and a file
+    /// with more matching city objects than features loses none of them.
+    #[tokio::test]
+    async fn a_feature_matching_in_several_city_objects_is_returned_once() -> Result<()> {
+        let file = dataset_scattered(3000, 2000, 3, 0, 1);
+        let path = file.path().to_str().unwrap();
+        let (reader, _stats) = HttpFcbReader::mock_from_file(path).await?;
+        let all = ids(&mut reader.select_all().await?).await?;
+        assert_eq!(all.len(), 3000);
+
+        // The writer orders features along the Hilbert curve, so the shared
+        // height is found by the feature's number, not its place in the file.
+        let number = |id: &String| id[1..id.len() - 2].parse::<usize>().unwrap();
+        let (shared, others): (Vec<String>, Vec<String>) =
+            all.iter().cloned().partition(|id| number(id) < 2000);
+        for (query, expected) in [
+            (vec![height(Operator::Eq, 1.0)], &shared),
+            (vec![height(Operator::Ge, 1.0)], &all),
+            (vec![height(Operator::Gt, 1.0)], &others),
+        ] {
+            let mut local = FcbReader::open(BufReader::new(std::fs::File::open(path)?))?
+                .select_attr_query(query.clone())?;
+            assert_eq!(local.features_count(), Some(expected.len()));
+            let mut local_ids = Vec::new();
+            while let Some(feature) = local.next()? {
+                local_ids.push(feature.cur_cj_feature()?.id);
+            }
+            assert!(&local_ids == expected, "the local reader");
+
+            let mut sequential = FcbReader::open(BufReader::new(std::fs::File::open(path)?))?
+                .select_attr_query_seq(query.clone())?;
+            assert_eq!(sequential.features_count(), Some(expected.len()));
+            let mut sequential_ids = Vec::new();
+            while let Some(feature) = sequential.next()? {
+                sequential_ids.push(feature.cur_cj_feature()?.id);
+            }
+            assert!(&sequential_ids == expected, "the sequential reader");
+
+            let (reader, _stats) = HttpFcbReader::mock_from_file(path).await?;
+            let mut iter = reader.select_attr_query(&query).await?;
+            assert_eq!(iter.features_count(), Some(expected.len()));
+            assert!(&ids(&mut iter).await? == expected, "the HTTP reader");
+        }
+        Ok(())
+    }
+
+    /// Matches scattered through the file cost their own bytes, not a
+    /// megabyte each: reading them fetches the index and then little more
+    /// than the features themselves.
+    #[tokio::test]
+    async fn scattered_matches_fetch_only_their_features() -> Result<()> {
+        // 2 kB features whose heights are a permutation of their positions,
+        // so a narrow range of heights names features far apart.
+        let file = dataset_scattered(8000, 0, 1, 2000, 7919);
+        let path = file.path().to_str().unwrap();
+        let query = vec![height(Operator::Ge, 4000.0), height(Operator::Le, 4007.0)];
+        let expected = local_ids(path, &query)?;
+        assert_eq!(expected.len(), 8);
+
+        let (reader, stats) = HttpFcbReader::mock_from_file(path).await?;
+        let mut iter = reader.select_attr_query(&query).await?;
+        let index_bytes = stats.read().unwrap().bytes_requested;
+        let mut feature_bytes = 0;
+        let mut found = Vec::new();
+        while let Some(feature) = iter.next().await? {
+            feature_bytes += feature.features_buf.len() as u64;
+            found.push(feature.cj_feature()?.id);
+        }
+        assert_eq!(found, expected);
+        let fetched = stats.read().unwrap().bytes_requested - index_bytes;
+        assert_eq!(fetched, feature_bytes);
+        Ok(())
+    }
+
+    /// Matches close together share requests, the bytes between them
+    /// included, and the whole read stays within the file.
+    #[tokio::test]
+    async fn neighbouring_matches_share_requests() -> Result<()> {
+        let file = dataset_scattered(8000, 0, 1, 2000, 1);
+        let path = file.path().to_str().unwrap();
+        // Every second feature of a run of 400.
+        let query = vec![height(Operator::Ge, 4000.0), height(Operator::Le, 4399.0)];
+        let expected = local_ids(path, &query)?;
+        assert_eq!(expected.len(), 400);
+
+        let (reader, stats) = HttpFcbReader::mock_from_file(path).await?;
+        let mut iter = reader.select_attr_query(&query).await?;
+        let (index_requests, index_bytes) = {
+            let stats = stats.read().unwrap();
+            (stats.request_count, stats.bytes_requested)
+        };
+        let mut feature_bytes = 0;
+        let mut found = Vec::new();
+        while let Some(feature) = iter.next().await? {
+            feature_bytes += feature.features_buf.len() as u64;
+            found.push(feature.cj_feature()?.id);
+        }
+        assert_eq!(found, expected);
+        let stats = stats.read().unwrap();
+        assert_eq!(stats.request_count - index_requests, 2);
+        assert_eq!(stats.bytes_requested - index_bytes, feature_bytes);
         Ok(())
     }
 
