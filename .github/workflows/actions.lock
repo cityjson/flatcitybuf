@@ -15,7 +15,7 @@ workflows:
         - 'taiki-e/install-action@v2.90.3'
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
-        - 'dtolnay/rust-toolchain@stable'
+        - 'dtolnay/rust-toolchain@v1'
         - 'swatinem/rust-cache@v2.9.3'
         - 'taiki-e/install-action@v2.90.3'
     '.github/workflows/deploy-api.yml':
@@ -36,7 +36,7 @@ workflows:
         - 'actions/setup-python@v7.1.0'
         - 'actions/upload-pages-artifact@v5.0.0'
         - 'astral-sh/setup-uv@v10.3.3'
-        - 'dtolnay/rust-toolchain@stable'
+        - 'dtolnay/rust-toolchain@v1'
         - 'softprops/action-gh-release@v3.0.4'
         - 'swatinem/rust-cache@v2.9.3'
         - 'taiki-e/install-action@v2.90.3'
@@ -45,7 +45,7 @@ workflows:
         - 'lycheeverse/lychee-action@v2.9.0'
     '.github/workflows/publish-crate.yml':
         - 'actions/checkout@v7.0.1'
-        - 'dtolnay/rust-toolchain@stable'
+        - 'dtolnay/rust-toolchain@v1'
         - 'taiki-e/install-action@v2.90.3'
     '.github/workflows/publish-npm.yml':
         - 'actions/checkout@v7.0.1'
@@ -114,9 +114,9 @@ dependencies:
         commit: 'sha1-f87e5991a6d7451dcb8d9637bfbc97413f497069'
         owner_id: 5429470
         repo_id: 288485773
-    'dtolnay/rust-toolchain@stable':
-        ref: 'stable'
-        commit: 'sha1-39008827e6b4319a349e9a42dfc90579dd25f1ca'
+    'dtolnay/rust-toolchain@v1':
+        ref: 'v1'
+        commit: 'sha1-d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         owner_id: 1940490
         repo_id: 260749683
     'google-github-actions/auth@v3.0.0':

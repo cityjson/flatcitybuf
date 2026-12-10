@@ -34,7 +34,7 @@ jobs:
       # dtolnay/rust-toolchain is the maintained replacement and is what the
       # CI workflows already use.
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
           components: rustfmt, clippy
