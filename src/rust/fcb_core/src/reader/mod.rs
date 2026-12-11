@@ -528,9 +528,12 @@ impl<R: Read, S> FeatureIter<R, S> {
             iter.state = State::ReadFirstFeatureSize
         }
 
-        iter.count = match &iter.item_filter {
-            Some(list) => Some(list.len()),
-            None => {
+        // A selection ends with its own list. The header's count is not a
+        // bound on one: it is zero in a file written without it.
+        iter.count = match (&iter.item_filter, &iter.item_attr_filter) {
+            (Some(list), _) => Some(list.len()),
+            (None, Some(list)) => Some(list.len()),
+            (None, None) => {
                 let feat_count = iter.buffer.header().features_count() as usize;
                 if feat_count > 0 {
                     Some(feat_count)

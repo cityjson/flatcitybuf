@@ -1991,3 +1991,50 @@ writes 6,000 features of which 5,000 share one `height`, and compares
 **Fix:** an entry that does not decode from the speculative fetch is read
 again by `read_http_payload_entry`: its count, then exactly its bytes, bounded
 by the start of the feature section.
+
+## 43. Rust local reader: a feature matching in several city objects was returned several times, and the list was cut at the feature count — FIXED
+
+**Where:** `fcb_core/src/reader/attr_query.rs` `select_attr_query` and
+`select_attr_query_seq`, and `reader/mod.rs` `FeatureIter::new`. The attribute
+index holds one entry per city object, each pointing at the feature that holds
+it, so a feature with three matching city objects is named three times. The
+local reader sorted that list and did not de-duplicate it, and the iterator
+stopped at the header's feature count. In a file of 3,000 features of three
+city objects each, `height >= 1` returned 3,000 buffers that were the first
+1,000 features three times over; the other 2,000 were lost, and
+`features_count()` said 9,000. The sequential reader, which cannot seek back,
+returned whichever feature followed instead. The HTTP reader and the C++,
+Python and TypeScript readers de-duplicate and were not affected.
+
+**Reproduction:** `http_reader::paging_tests::a_feature_matching_in_several_city_objects_is_returned_once`
+compares the seekable, sequential and HTTP readers with the features of
+`select_all` for `Eq`, `Ge` and `Gt`.
+
+**Fix:** both local paths de-duplicate the sorted offsets, and an attribute
+selection ends with its own list rather than with the header's count.
+
+## 44. Rust HTTP reader: every attribute hit outside the buffer cost a megabyte — FIXED
+
+**Where:** `fcb_core/src/http_reader/mod.rs` `SelectAttr::next_buffer`. It read
+each selected feature through the buffered client with the minimum request
+size the index search had left behind, 1 MiB. A hit outside the buffer
+therefore fetched 1 MiB to read one feature. Before the hits were sorted by
+offset (the pagination entry above) they came in key order, so nearly every
+hit was outside the buffer: 6,001 features of 2 kB matched by a range cost
+6,004 requests and 6.3 GB on a 46 MB file. Sorted, the total is bounded by the
+file, but 21 scattered matches holding 44 kB still fetched 23 MB of a 47 MB
+file.
+
+**Reproduction:** `http_reader::paging_tests::scattered_matches_fetch_only_their_features`,
+`a_feature_longer_than_the_guess_is_completed` and
+`neighbouring_matches_share_requests` count the bytes and requests of the
+mock range client after the index search.
+
+**Fix:** `SelectAttr` groups hits that start within 256 KiB of one another,
+the threshold of the bounding-box path, and reads a group through one buffer
+from its first start to its last. The index does not record a feature's
+length, so the request that reaches the last feature of a group, or a hit on
+its own, also asks for a guess at that feature's length: twice the mean of the
+features the selection has read, 16 KiB before the first. A feature no longer
+than the guess costs one request; a longer one is completed with exactly the
+bytes it lacks.
