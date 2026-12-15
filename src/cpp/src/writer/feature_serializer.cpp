@@ -404,8 +404,10 @@ std::int32_t to_vertex_coordinate(const nlohmann::ordered_json& c) {
 }
 
 /// Encodes `attr` against `schema`, or against a freshly-built schema of
-/// its own when `attr` carries a key `schema` does not know. Mirrors
-/// `to_fcb_attribute` (writer/serializer.rs:1151-1174).
+/// its own when `attr` carries a key `schema` does not know, or a null whose
+/// column in `schema` cannot store one. The own schema gives each null a
+/// `Json` column, so the null is kept. Mirrors `to_fcb_attribute`
+/// (writer/serializer.rs).
 struct FcbAttribute {
     ::flatbuffers::Offset<::flatbuffers::Vector<std::uint8_t>> attr_offset;
     std::optional<AttributeSchema> own_schema;
@@ -415,14 +417,15 @@ FcbAttribute to_fcb_attribute(::flatbuffers::FlatBufferBuilder& fbb,
                               const nlohmann::ordered_json& attr, const AttributeSchema& schema) {
     bool is_own_schema = false;
     for (const auto& [key, val] : attr.items()) {
-        if (schema.find(key) == schema.end()) {
+        auto it = schema.find(key);
+        if (it == schema.end() || !fits_column(it->second.second, val)) {
             is_own_schema = true;
             break;
         }
     }
     if (is_own_schema) {
         AttributeSchema own_schema;
-        add_attributes(own_schema, attr);
+        add_attributes_keeping_nulls(own_schema, attr);
         auto encoded = encode_attributes_with_schema(attr, own_schema);
         return {fbb.CreateVector(encoded), std::move(own_schema)};
     }
@@ -447,14 +450,14 @@ FcbAttribute to_fcb_attribute(::flatbuffers::FlatBufferBuilder& fbb,
             other[key] = val;
     }
 
-    // Keyed on the members being present at all, before any `null` is
-    // dropped: `{"unit": null}` still writes an (empty) blob and columns.
+    // Keyed on the members being present at all. A `null` member gets a
+    // `Json` column and is written as the text `null`.
     std::optional<::flatbuffers::Offset<::flatbuffers::Vector<std::uint8_t>>> attributes_off;
     std::optional<::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<::Column>>>>
         columns_off;
     if (!other.empty()) {
         AttributeSchema schema;
-        add_attributes(schema, other);
+        add_attributes_keeping_nulls(schema, other);
         auto encoded = encode_attributes_with_schema(other, schema);
         attributes_off = fbb.CreateVector(encoded);
         columns_off = to_columns(fbb, schema);

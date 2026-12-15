@@ -24,6 +24,13 @@ pub trait AttributeSchemaMethods {
     /// typed from its value. A `null` member says nothing about the type and
     /// adds no column.
     fn add_attributes(&mut self, attrs: &Map<String, Value>);
+
+    /// Adds a column for each member of `attrs` the schema does not have yet,
+    /// as [`add_attributes`](Self::add_attributes) does, except that a `null`
+    /// member gets a `Json` column. That column holds the JSON text `null`,
+    /// so the member survives a round trip. Use it for a schema that belongs
+    /// to one set of attributes, such as a City Object's own columns.
+    fn add_attributes_keeping_nulls(&mut self, attrs: &Map<String, Value>);
 }
 
 impl AttributeSchemaMethods for AttributeSchema {
@@ -36,6 +43,29 @@ impl AttributeSchemaMethods for AttributeSchema {
             }
         }
     }
+
+    fn add_attributes_keeping_nulls(&mut self, attrs: &Map<String, Value>) {
+        for (key, val) in attrs.iter() {
+            if self.contains_key(key) {
+                continue;
+            }
+            let coltype = if val.is_null() {
+                Some(ColumnType::Json)
+            } else {
+                guess_type(val)
+            };
+            if let Some(coltype) = coltype {
+                self.insert(key.clone(), (self.len() as u16, coltype));
+            }
+        }
+    }
+}
+
+/// Whether `encode_attributes_with_schema` can store `val` in a column of
+/// `coltype`. A `null` fits only a `Json` column, as the JSON text `null`:
+/// every other type has no spelling for it.
+pub(crate) fn fits_column(coltype: ColumnType, val: &Value) -> bool {
+    !val.is_null() || coltype == ColumnType::Json
 }
 
 /// Naive type-guessing. You could use your schema or logic as in your Python code.
@@ -105,7 +135,9 @@ pub(crate) fn encode_attributes_with_schema(
     sorted_schema.sort_by_key(|(_, (index, _))| *index);
 
     for (name, (index, coltype)) in sorted_schema {
-        let Some(val) = attr.get(name).filter(|v| !v.is_null()) else {
+        // A `null` member is written only to a `Json` column, as the text
+        // `null`. In any other column it is skipped, as an absent one is.
+        let Some(val) = attr.get(name).filter(|v| fits_column(*coltype, v)) else {
             continue;
         };
 
@@ -403,6 +435,36 @@ mod tests {
     }
 
     #[test]
+    fn add_attributes_keeping_nulls_gives_a_null_a_json_column() {
+        let attrs = json!({"name": "x", "note": null});
+        let attrs = attrs.as_object().unwrap();
+
+        let mut shared = AttributeSchema::new();
+        shared.add_attributes(attrs);
+        assert_eq!(shared.get("note"), None);
+
+        let mut own = AttributeSchema::new();
+        own.add_attributes_keeping_nulls(attrs);
+        assert_eq!(own.get("name"), Some(&(0, ColumnType::String)));
+        assert_eq!(own.get("note"), Some(&(1, ColumnType::Json)));
+    }
+
+    #[test]
+    fn a_null_is_encoded_only_in_a_json_column() {
+        let attrs = json!({"a": null, "b": null});
+        let attrs = attrs.as_object().unwrap();
+        let mut schema = AttributeSchema::new();
+        schema.insert("a".to_string(), (0, ColumnType::Json));
+        schema.insert("b".to_string(), (1, ColumnType::String));
+
+        let encoded = encode_attributes_with_schema(attrs, &schema);
+
+        // Column 0, then the u32 length 4, then the text `null`. Column 1
+        // cannot hold a null and is not written.
+        assert_eq!(encoded, [&[0u8, 0, 4, 0, 0, 0][..], b"null"].concat());
+    }
+
+    #[test]
     fn test_attribute_serialization() -> Result<()> {
         let test_cases = vec![
             // Case 1: Same schema
@@ -468,6 +530,7 @@ mod tests {
                         "json": {
                             "hoge": "fuga"
                         },
+                        "exception": null
                 }),
                 json!({
                     "attributes": {
@@ -538,8 +601,9 @@ mod tests {
 
             let mut fbb = FlatBufferBuilder::new();
             let feature = {
-                let (attr_buf, _) =
+                let (attr_buf, own_schema) =
                     to_fcb_attribute(&mut fbb, attrs.as_object().unwrap(), &common_schema);
+                let own_columns = own_schema.map(|schema| to_columns(&mut fbb, &schema));
                 let city_object = {
                     let id = fbb.create_string("test");
                     CityObject::create(
@@ -547,6 +611,7 @@ mod tests {
                         &CityObjectArgs {
                             id: Some(id),
                             attributes: Some(attr_buf),
+                            columns: own_columns,
                             ..Default::default()
                         },
                     )
@@ -567,9 +632,15 @@ mod tests {
 
             let finished_data = fbb.finished_data();
             let feature_buf = root_as_city_feature(finished_data).unwrap();
-            let attributes = feature_buf.objects().unwrap().get(0).attributes().unwrap();
+            let object = feature_buf.objects().unwrap().get(0);
+            let attributes = object.attributes().unwrap();
+            // An object's own columns, when it has them, override the
+            // header's.
+            let columns = object
+                .columns()
+                .unwrap_or_else(|| header_buf.columns().unwrap());
 
-            let decoded = decode_attributes(&header_buf.columns().unwrap(), attributes);
+            let decoded = decode_attributes(&columns, attributes);
 
             assert_eq!(
                 expected, decoded,

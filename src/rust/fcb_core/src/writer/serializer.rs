@@ -1,4 +1,6 @@
-use crate::attribute::{encode_attributes_with_schema, AttributeSchema, AttributeSchemaMethods};
+use crate::attribute::{
+    encode_attributes_with_schema, fits_column, AttributeSchema, AttributeSchemaMethods,
+};
 use crate::fb::{
     Address, AddressArgs, Appearance, AppearanceArgs, CityFeature, CityFeatureArgs, CityObject,
     CityObjectArgs, CityObjectType, Geometry, GeometryArgs, GeometryType, Material, MaterialArgs,
@@ -774,7 +776,7 @@ pub(super) fn to_address<'a>(
         (None, None)
     } else {
         let mut schema = AttributeSchema::new();
-        schema.add_attributes(&address.other);
+        schema.add_attributes_keeping_nulls(&address.other);
         let encoded = encode_attributes_with_schema(&address.other, &schema);
         (
             Some(fbb.create_vector(&encoded)),
@@ -1252,15 +1254,17 @@ pub(super) fn to_fcb_attribute<'a>(
     flatbuffers::WIPOffset<flatbuffers::Vector<'a, u8>>,
     Option<AttributeSchema>,
 ) {
-    let mut is_own_schema = false;
-    for (key, _) in attr.iter() {
-        if !schema.contains_key(key) {
-            is_own_schema = true;
-        }
-    }
+    // The object needs columns of its own when the shared schema has no
+    // column for a member, or when a member is `null` and its shared column
+    // cannot store a null. Its own columns give each `null` member a `Json`
+    // column, so the null is kept and not dropped.
+    let is_own_schema = attr.iter().any(|(key, val)| match schema.get(key) {
+        Some((_, coltype)) => !fits_column(*coltype, val),
+        None => true,
+    });
     if is_own_schema {
         let mut own_schema = AttributeSchema::new();
-        own_schema.add_attributes(attr);
+        own_schema.add_attributes_keeping_nulls(attr);
         let encoded = encode_attributes_with_schema(attr, &own_schema);
         (fbb.create_vector(&encoded), Some(own_schema))
     } else {

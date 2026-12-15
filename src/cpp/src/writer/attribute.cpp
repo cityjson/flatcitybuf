@@ -241,6 +241,26 @@ void add_attributes(AttributeSchema& schema, const nlohmann::ordered_json& attrs
     }
 }
 
+void add_attributes_keeping_nulls(AttributeSchema& schema, const nlohmann::ordered_json& attrs) {
+    if (!attrs.is_object()) {
+        add_attributes(schema, attrs);
+        return;
+    }
+    for (const auto& [key, val] : attrs.items()) {
+        if (schema.find(key) != schema.end())
+            continue;
+        const auto coltype = val.is_null() ? std::optional(::ColumnType::Json) : guess_type(val);
+        if (coltype) {
+            schema.emplace(key,
+                           std::make_pair(static_cast<std::uint16_t>(schema.size()), *coltype));
+        }
+    }
+}
+
+bool fits_column(::ColumnType coltype, const nlohmann::ordered_json& val) {
+    return !val.is_null() || coltype == ::ColumnType::Json;
+}
+
 std::size_t attr_size(::ColumnType coltype, const nlohmann::ordered_json& colval) {
     switch (coltype) {
         case ::ColumnType::Byte:
@@ -289,8 +309,10 @@ std::vector<std::uint8_t> encode_attributes_with_schema(const nlohmann::ordered_
 
     for (const auto& [name, idx_type] : sorted) {
         const auto [index, coltype] = idx_type;
+        // A `null` member is written only to a `Json` column, as the text
+        // `null`. In any other column it is skipped, as an absent one is.
         auto it = attr.find(name);
-        if (it == attr.end() || it->is_null())
+        if (it == attr.end() || !fits_column(coltype, *it))
             continue;
         const nlohmann::ordered_json& val = *it;
 
