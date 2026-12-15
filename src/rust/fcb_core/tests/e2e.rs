@@ -13,7 +13,7 @@ use fcb_core::{
 use pretty_assertions::assert_eq;
 use std::{
     fs::File,
-    io::{BufReader, Cursor},
+    io::{BufReader, Cursor, Read},
     path::PathBuf,
 };
 
@@ -30,7 +30,11 @@ fn roundtrip(fixture: &str) -> Result<RoundTrip> {
         .join("tests")
         .join("data")
         .join(fixture);
-    let seq = match read_cityjson_from_reader(BufReader::new(File::open(path)?), CJTypeKind::Seq)? {
+    roundtrip_seq(BufReader::new(File::open(path)?))
+}
+
+fn roundtrip_seq<R: Read>(input: BufReader<R>) -> Result<RoundTrip> {
+    let seq = match read_cityjson_from_reader(input, CJTypeKind::Seq)? {
         CJType::Seq(seq) => seq,
         _ => panic!("expected CityJSONSeq"),
     };
@@ -88,29 +92,13 @@ fn roundtrip(fixture: &str) -> Result<RoundTrip> {
     })
 }
 
-/// The input as FCB can store it. A `null` attribute is dropped: every
-/// column type has a fixed width and the format has no null bit, so there is
-/// nothing to write. Supporting it is a format change (a null bit or a Null
-/// column type) and a C++ port.
-fn without_null_attributes(mut features: Vec<CityJSONFeature>) -> Vec<CityJSONFeature> {
-    for co in features
-        .iter_mut()
-        .flat_map(|f| f.city_objects.values_mut())
-    {
-        if let Some(attributes) = co.attributes.as_mut() {
-            attributes.retain(|_, v| !v.is_null());
-        }
-    }
-    features
-}
-
 /// 3DBAG buildings: attributes, three LoDs of Solids, semantic surfaces
 /// with extra members, parents and children.
 #[test]
 fn a_3dbag_tile_roundtrips() -> Result<()> {
     let rt = roundtrip("small.city.jsonl")?;
 
-    assert_eq!(rt.decoded_features, without_null_attributes(rt.features));
+    assert_eq!(rt.decoded_features, rt.features);
 
     // The header has a field per metadata member the schema names, and
     // nowhere for the ones it does not.
@@ -136,7 +124,7 @@ fn geometry_templates_and_instances_roundtrip() -> Result<()> {
         rt.header.geometry_templates
     );
     assert_eq!(rt.decoded_header.appearance, rt.header.appearance);
-    assert_eq!(rt.decoded_features, without_null_attributes(rt.features));
+    assert_eq!(rt.decoded_features, rt.features);
     Ok(())
 }
 
@@ -148,6 +136,41 @@ fn an_extension_roundtrips() -> Result<()> {
 
     assert!(rt.header.extensions.is_some());
     assert_eq!(rt.decoded_header.extensions, rt.header.extensions);
-    assert_eq!(rt.decoded_features, without_null_attributes(rt.features));
+    assert_eq!(rt.decoded_features, rt.features);
+    Ok(())
+}
+
+/// A `null` attribute is kept, not dropped (issue #89). The CityJSON
+/// specification allows `null` as an attribute value, and `"note": null`
+/// is not the same as no `note` member. The second feature has the same
+/// members with values, so the shared schema has a typed column for each
+/// of them, and the first feature must store its nulls in columns of its
+/// own.
+#[test]
+fn null_attributes_roundtrip() -> Result<()> {
+    let input = concat!(
+        r#"{"type":"CityJSON","version":"2.0","transform":{"scale":[0.001,0.001,0.001],"translate":[0.0,0.0,0.0]},"CityObjects":{},"vertices":[]}"#,
+        "\n",
+        r#"{"type":"CityJSONFeature","id":"b1","CityObjects":{"b1":{"type":"Building","attributes":{"name":"x","note":null,"height":null,"tags":null},"address":[{"LocalityName":"Delft","unit":null}],"geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2]]]}]}},"vertices":[[0,0,0],[1000,0,0],[0,1000,0]]}"#,
+        "\n",
+        r#"{"type":"CityJSONFeature","id":"b2","CityObjects":{"b2":{"type":"Building","attributes":{"name":"y","note":"z","height":12.5,"tags":["a"]},"geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2]]]}]}},"vertices":[[0,0,0],[1000,0,0],[0,1000,0]]}"#,
+        "\n",
+    );
+    let rt = roundtrip_seq(BufReader::new(Cursor::new(input)))?;
+
+    let b1 = rt
+        .decoded_features
+        .iter()
+        .find(|f| f.id == "b1")
+        .expect("feature b1 is read back");
+    let attributes = b1.city_objects["b1"]
+        .attributes
+        .as_ref()
+        .expect("b1 has attributes");
+    assert_eq!(attributes.get("note"), Some(&serde_json::Value::Null));
+    assert_eq!(attributes.get("height"), Some(&serde_json::Value::Null));
+    assert_eq!(attributes.get("tags"), Some(&serde_json::Value::Null));
+
+    assert_eq!(rt.decoded_features, rt.features);
     Ok(())
 }

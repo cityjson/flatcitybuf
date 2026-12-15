@@ -50,16 +50,28 @@ using AttributeSchema = std::map<std::string, std::pair<std::uint16_t, ::ColumnT
 /// null values are left alone.
 void add_attributes(AttributeSchema& schema, const nlohmann::ordered_json& attrs);
 
+/// Same as `add_attributes`, except that a `null` member gets a `Json`
+/// column. That column holds the JSON text `null`, so the member survives a
+/// round trip. Use it for a schema that belongs to one set of attributes,
+/// such as a City Object's own columns or an address. Mirrors
+/// `add_attributes_keeping_nulls` (writer/attribute.rs).
+void add_attributes_keeping_nulls(AttributeSchema& schema, const nlohmann::ordered_json& attrs);
+
+/// Whether `encode_attributes_with_schema` can store `val` in a column of
+/// `coltype`. A `null` fits only a `Json` column, as the JSON text `null`.
+bool fits_column(::ColumnType coltype, const nlohmann::ordered_json& val);
+
 /// Byte width one value of `coltype` occupies in the attribute blob,
 /// EXCLUDING the 2-byte column-index prefix every record also carries.
 std::size_t attr_size(::ColumnType coltype, const nlohmann::ordered_json& colval);
 
 /// Encodes `attr` (a CityJSON attributes object) against `schema`: repeated
 /// `[u16 LE column index][value]` records, one per schema member present
-/// and non-null in `attr`, in ascending column-index order (NOT `attr`'s own
-/// JSON key order). A schema member absent from `attr`, or explicitly null,
-/// is skipped -- not zero-filled. Returns an empty vector for a non-object
-/// or empty `attr`.
+/// in `attr`, in ascending column-index order (NOT `attr`'s own JSON key
+/// order). A schema member absent from `attr` is skipped -- not
+/// zero-filled. A null member is written as the text `null` when its column
+/// is `Json`, and skipped otherwise (see `fits_column`). Returns an empty
+/// vector for a non-object or empty `attr`.
 std::vector<std::uint8_t> encode_attributes_with_schema(const nlohmann::ordered_json& attr,
                                                         const AttributeSchema& schema);
 

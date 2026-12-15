@@ -115,12 +115,12 @@ static void assert_feature_equal(const json& orig, const json& deser) {
         }
 
         // attributes — every non-null original key must be present with equal value.
-        // FCB encodes null attributes as absent (by design), so null values are skipped.
+        // Writers before issue #89 dropped null attributes, so null values are skipped.
         if (orig_co.contains("attributes")) {
             assert(deser_co.contains("attributes"));
             for (auto& [k, v] : orig_co["attributes"].items()) {
                 if (v.is_null())
-                    continue;  // null → absent after FCB roundtrip, skip
+                    continue;  // an older writer may have dropped it, skip
                 if (!deser_co["attributes"].contains(k)) {
                     std::cerr << "[FAIL] attribute '" << k << "' missing in '" << co_id << "'"
                               << std::endl;

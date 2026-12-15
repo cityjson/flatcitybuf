@@ -173,6 +173,37 @@ TEST_CASE("a schema member absent from attrs is skipped, not zero-filled") {
     CHECK(decoded[0].first == "a");
 }
 
+TEST_CASE("add_attributes_keeping_nulls gives a null member a json column") {
+    const auto attrs = nlohmann::ordered_json::parse(R"({"name": "x", "note": null})");
+
+    AttributeSchema shared;
+    add_attributes(shared, attrs);
+    CHECK(shared.find("note") == shared.end());
+
+    AttributeSchema own;
+    add_attributes_keeping_nulls(own, attrs);
+    CHECK(own.at("name") == std::make_pair(std::uint16_t{0}, ::ColumnType::String));
+    CHECK(own.at("note") == std::make_pair(std::uint16_t{1}, ::ColumnType::Json));
+}
+
+TEST_CASE("a null member is encoded only in a json column, as the text null") {
+    AttributeSchema schema;
+    schema.emplace("a", std::make_pair(std::uint16_t{0}, ::ColumnType::Json));
+    schema.emplace("b", std::make_pair(std::uint16_t{1}, ::ColumnType::String));
+    const auto attrs = nlohmann::ordered_json::parse(R"({"a": null, "b": null})");
+
+    auto encoded = encode_attributes_with_schema(attrs, schema);
+
+    // Column 0, then the u32 length 4, then the text `null`. Column 1 cannot
+    // hold a null and is not written. Mirrors the Rust writer's test.
+    const std::vector<std::uint8_t> expected = {0, 0, 4, 0, 0, 0, 'n', 'u', 'l', 'l'};
+    CHECK(encoded == expected);
+    auto decoded = decode_attributes(bytes_view(encoded), to_column_info(schema));
+    REQUIRE(decoded.size() == 1);
+    CHECK(decoded[0].first == "a");
+    CHECK(decoded[0].second.s == "null");
+}
+
 TEST_CASE("to_columns builds a Header whose columns round-trip through the reader") {
     AttributeSchema schema;
     add_attributes(schema, nlohmann::ordered_json{{"b_col", true}, {"a_col", 5}});

@@ -319,25 +319,36 @@ attributes are stored as a binary blob with values encoded according to their ty
 - **json**: length-prefixed json string
 - **binary**: length-prefixed binary data
 
-### null values — absence is the only null
+### null values are stored as a `Json` value
 
-the attribute encoding has **no null representation**: a record holds
-(column index, value) pairs, and "null" can only be expressed by not writing
-the pair at all. the rust writer enforces this on both sides of the schema:
+CityJSON allows `null` as an attribute value, and `"key": null` is not the
+same as an absent key. the binary encoding has no null bit. so the writer
+stores a null as the value of a `Json` column, which is the u32 length 4
+followed by the utf-8 text `null`. every reader already parses a `Json` value
+as json, so it reads the value back as `null`. files written before this rule
+have no such records and read as before. a null attribute that an older
+writer dropped stays absent.
 
-- null-valued keys are kept out of the inferred column schema
-  (`src/rust/fcb_core/src/writer/attribute.rs:34` —
-  `if !self.contains_key(key) && !val.is_null()`), and
-- keys that are in the schema but null on a given object are skipped at encode
-  time (`src/rust/fcb_core/src/writer/attribute.rs:121-123` —
-  `if val.is_null() { continue; }`).
+the rust writer applies the rule in these places.
 
-consequently a round-trip through the format drops null-valued attributes:
-`"eindgeldigheid": null` in the input CityJSONSeq comes back as no
-`eindgeldigheid` key at all. `"key": null` and "key absent" are
-indistinguishable after encoding, **deliberately** — readers, ports and test
-expectations must not treat the dropped keys as data loss, and must not invent
-a null when a schema column is missing from an object's blob.
+- the shared schema (`Header.columns`) gets no column from a null value.
+  `add_attributes` skips it, so a later non-null value decides the column's
+  type (`src/rust/fcb_core/src/writer/attribute.rs` `add_attributes`).
+- a null fits only a `Json` column (`fits_column`). a city object gets its own
+  `CityObject.columns` when one of its null members has no shared column or a
+  shared column that is not `Json`. in that schema each null member has a
+  `Json` column (`add_attributes_keeping_nulls`,
+  `src/rust/fcb_core/src/writer/serializer.rs` `to_fcb_attribute`).
+- an address always has its own columns, built the same way, so a null
+  member of an address is kept too (`to_address`).
+- `encode_attributes_with_schema` writes a null member as the text `null`
+  when its column is `Json`, and skips it otherwise. semantic surfaces are
+  the one place where a null can still be dropped. their extra members share
+  one file-wide schema (`Header.semantic_columns`) and have no per-surface
+  columns, so a null semantic member is kept only when its column is `Json`.
+
+a reader must not invent a null for a schema column that is absent from an
+object's blob. absent means the key is not there.
 
 (this is unrelated to the `u32::MAX` = 4294967295 sentinel, which marks "no
 value" in semantics values and appearance index arrays — that sentinel exists
@@ -358,7 +369,7 @@ attributes must be decoded against the schema of the `CityObject` that owns them
 `CityObject.address` holds the CityJSON `address` array, one `Address` table per entry, in order. an address's members are free-form, so each `Address` carries its own schema:
 
 - `Address.columns` is the schema its `attributes` blob is encoded with. it is always set when `attributes` is; `Header.columns` is never used for an address.
-- `Address.attributes` holds every member but `location`, encoded exactly as object attributes are (see "null values": a `null` member is not written).
+- `Address.attributes` holds every member but `location`, encoded exactly as object attributes are. a `null` member is written as a `Json` value `null` (see "null values").
 - `Address.location` is the `location` member, a `MultiPoint` `Geometry` whose boundaries index the feature's `vertices`, like any other geometry of the feature.
 
 an absent `address` field means the object has no addresses. files written before the field existed read as having none.

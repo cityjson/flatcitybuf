@@ -1833,8 +1833,8 @@ address was lost.
 **Fix:** `CityObject.address:[Address]`, where `Address` holds every member
 but `location` as an attribute blob with its own `columns`, and `location` as a
 `Geometry`. Written and read by Rust and C++; read by Python and TypeScript.
-Corpus fixture: `object_address`. Null members are not written, as everywhere
-else in the format.
+Corpus fixture: `object_address`. A null member is written as a `Json` value
+`null` (entry 45).
 
 ## 39. Extension declarations kept only `url` and `version` — FIXED (branch `citygml-io`)
 
@@ -2038,3 +2038,32 @@ its own, also asks for a guess at that feature's length: twice the mean of the
 features the selection has read, 16 KiB before the first. A feature no longer
 than the guess costs one request; a longer one is completed with exactly the
 bytes it lacks.
+
+## 45. Rust and C++ writers: a `null` attribute was dropped (issue #89) - FIXED
+
+**Where:** `fcb_core/src/writer/attribute.rs` `encode_attributes_with_schema`
+and `fcb_core/src/writer/serializer.rs` `to_fcb_attribute` and `to_address`,
+and the same functions in `src/cpp/src/writer`. The encoder skipped every
+`null` member, and the schema builder gave a `null` member no column. A round
+trip through `fcb ser` and `fcb deser` turned `{"name": "x", "note": null}`
+into `{"name": "x"}`. CityJSON allows `null` as an attribute value, so a
+reader could no longer tell "no value" from "no such attribute". In 3DBAG
+data, attributes such as `eindgeldigheid` are often `null`.
+
+**Reproduction:** `tests/e2e.rs` `null_attributes_roundtrip` writes nulls in
+typed columns, in a `Json` column, in columns the shared schema does not have
+and in an address, and compares the whole feature after the round trip.
+`a_3dbag_tile_roundtrips` now compares the features of `small.city.jsonl`
+without removing their nulls. The C++ oracle
+`check_whole_file_byte_exact("object_address")` holds the C++ writer to the
+same bytes.
+
+**Fix:** a null is written as the value of a `Json` column, which is the text
+`null`. A city object whose null member has no `Json` column in the shared
+schema gets its own columns, where each null member has a `Json` column. An
+address does the same. No format change is needed. Every reader in this
+repository already parses a `Json` value as json, and fcb 0.10.0 reads the new
+files with the nulls in place. Files written before the fix read as before.
+The corpus fixtures `small`, `no_count` and `object_address` were regenerated.
+Semantic surface members are still dropped when `null` in a typed column,
+because they share one file-wide schema and have no per-surface columns.
