@@ -93,7 +93,7 @@ jobs:
       # `permissions: contents: write` above is what authorizes this call.
       - name: Create GitHub Release
         if: steps.check_tag.outputs.TAG_EXISTS == 'false'
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: v${{ steps.extract_version.outputs.VERSION }}
           name: v${{ steps.extract_version.outputs.VERSION }}
@@ -240,7 +240,7 @@ jobs:
       # `env: GITHUB_TOKEN:` here was never read. The job-level
       # `permissions: contents: write` above is what authorizes this call.
       - name: Attach to GitHub Release
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: v${{ needs.create-release.outputs.version }}
           files: ${{ matrix.artifact_name }}.*
