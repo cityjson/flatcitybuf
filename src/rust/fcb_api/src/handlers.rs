@@ -38,6 +38,38 @@ pub(crate) fn collect_features(
     })
 }
 
+/// Shifts every vertex in `features` so each axis starts at 0 and returns a
+/// copy of `metadata` with `transform.translate` shifted by the same amount.
+/// Pure integer subtraction on vertices; no-op when `features` has no vertices
+/// or is already anchored at 0.
+pub(crate) fn rebase_response(
+    metadata: &serde_json::Value,
+    features: &mut [CityJSONFeature],
+) -> serde_json::Value {
+    let mut min = [i64::MAX; 3];
+    for v in features.iter().flat_map(|f| &f.vertices) {
+        for k in 0..3 {
+            min[k] = min[k].min(v[k]);
+        }
+    }
+    let mut out = metadata.clone();
+    if min[0] == i64::MAX || min == [0, 0, 0] {
+        return out;
+    }
+    let mut transform: cjseq::Transform =
+        serde_json::from_value(out["transform"].take()).expect("CityJSON header has transform");
+    for k in 0..3 {
+        transform.translate[k] += min[k] as f64 * transform.scale[k];
+    }
+    out["transform"] = serde_json::to_value(&transform).unwrap();
+    for v in features.iter_mut().flat_map(|f| &mut f.vertices) {
+        for k in 0..3 {
+            v[k] -= min[k];
+        }
+    }
+    out
+}
+
 impl BboxQuery {
     pub fn pagination(&self, maximum: u32) -> Result<(usize, usize), StatusCode> {
         let limit = self.limit.unwrap_or(DEFAULT_LIMIT as u64);

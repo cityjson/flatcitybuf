@@ -250,8 +250,33 @@ async fn local_and_http_listing() {
         let (status, _, body) = request(&app, "/collections/pand/items?limit=2").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["numberReturned"], 2);
-        let got: Vec<_> = body["features"].as_array().unwrap().to_vec();
-        assert_eq!(got, d.features[..2]);
+        let features = body["features"].as_array().unwrap();
+        // Hilbert order returns [[20,20,0]], [[10,10,0]], rebased locally by [10,10,0].
+        assert_eq!(features[0]["vertices"], json!([[10, 10, 0]]));
+        assert_eq!(features[1]["vertices"], json!([[0, 0, 0]]));
+        assert_features_match(&body["metadata"], features, &d.metadata, &d.features[..2]);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/collections/pand/items?f=cjseq&limit=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut lines = std::str::from_utf8(&bytes).unwrap().lines();
+        let meta: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let seq: Vec<Value> = lines.map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(seq[0]["vertices"], json!([[10, 10, 0]]));
+        assert_eq!(seq[1]["vertices"], json!([[0, 0, 0]]));
+        assert_features_match(&meta, &seq, &d.metadata, &d.features[..2]);
+
         assert_eq!(
             request(&app, "/collections/absent").await.0,
             StatusCode::NOT_FOUND
@@ -369,8 +394,18 @@ async fn flask_metadata_and_provenance() {
             ),
         )
         .await;
-        assert_eq!(item["metadata"], d.metadata);
-        assert_eq!(item["feature"], d.features[0]);
+        // Single-item metadata preserves everything except the locally rebased translate.
+        let mut expected_meta = d.metadata.clone();
+        expected_meta["transform"]["translate"] =
+            json!(real_vertices(&d.metadata, &d.features[0])[0]);
+        assert_eq!(item["metadata"], expected_meta);
+        assert_eq!(item["feature"]["vertices"], json!([[0, 0, 0]]));
+        assert_features_match(
+            &item["metadata"],
+            std::slice::from_ref(&item["feature"]),
+            &d.metadata,
+            &d.features[..1],
+        );
         let (_, _, collection) = request(&app, "/collections/pand").await;
         assert_eq!(collection["cityjson"]["transform"], d.metadata["transform"]);
         assert_eq!(collection["version"]["collection"], "release-test");
@@ -469,6 +504,48 @@ async fn crs_validation_headers_and_axis_order() {
     }
 }
 
+fn real_vertices(metadata: &Value, feature: &Value) -> Vec<[f64; 3]> {
+    let scale = metadata["transform"]["scale"].as_array().unwrap();
+    let translate = metadata["transform"]["translate"].as_array().unwrap();
+    feature["vertices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            std::array::from_fn(|k| {
+                v[k].as_i64().unwrap() as f64 * scale[k].as_f64().unwrap()
+                    + translate[k].as_f64().unwrap()
+            })
+        })
+        .collect()
+}
+
+fn assert_features_match(
+    got_meta: &Value,
+    got_features: &[Value],
+    exp_meta: &Value,
+    exp_features: &[Value],
+) {
+    assert_eq!(got_features.len(), exp_features.len());
+    for (got, exp) in got_features.iter().zip(exp_features) {
+        assert_eq!(got["id"], exp["id"]);
+        assert_eq!(got["CityObjects"], exp["CityObjects"]);
+        let got_pts = real_vertices(got_meta, got);
+        let exp_pts = real_vertices(exp_meta, exp);
+        assert_eq!(got_pts.len(), exp_pts.len());
+        for (g, e) in got_pts.iter().zip(&exp_pts) {
+            for k in 0..3 {
+                assert!(
+                    (g[k] - e[k]).abs() < 1e-9,
+                    "axis {k}: got={} exp={}",
+                    g[k],
+                    e[k]
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn pagination_preserves_features_and_filter() {
     let d = Dataset::new();
@@ -476,8 +553,7 @@ async fn pagination_preserves_features_and_filter() {
     for url in [d.file.path().to_str().unwrap().into(), server.url.clone()] {
         let app = create_app_with_config(d.config(url)).await.unwrap();
         for selection in ["", "&bbox=84000,445000,86000,447000", "&filter=height%3E0"] {
-            let mut all = vec![];
-            for offset in 0..3 {
+            for (offset, expected) in d.features.iter().enumerate() {
                 let (status, _, body) = request(
                     &app,
                     &format!("/collections/pand/items?limit=1&offset={offset}{selection}"),
@@ -485,9 +561,15 @@ async fn pagination_preserves_features_and_filter() {
                 .await;
                 assert_eq!(status, StatusCode::OK);
                 assert_eq!(body["numberMatched"], 3);
-                all.extend(body["features"].as_array().unwrap().iter().cloned());
+                let page = body["features"].as_array().unwrap();
+                assert_features_match(
+                    &body["metadata"],
+                    page,
+                    &d.metadata,
+                    std::slice::from_ref(expected),
+                );
+                assert_eq!(page[0]["vertices"], json!([[0, 0, 0]]));
             }
-            assert_eq!(all, d.features);
         }
         let (_, _, body) = request(&app, "/collections/pand/items?filter=height%3E0&limit=1").await;
         for link in body["links"].as_array().unwrap() {

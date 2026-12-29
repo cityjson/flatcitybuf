@@ -18,7 +18,8 @@ use tracing::{error, info, warn};
 use crate::constants::*;
 use crate::filter_parser::{parse_filter, ParseError};
 use crate::handlers::{
-    collect_features, determine_format, validate_output_crs, BboxQuery, FeatureQuery,
+    collect_features, determine_format, rebase_response, validate_output_crs, BboxQuery,
+    FeatureQuery,
 };
 use crate::link::{build_feature_links, build_link_header, build_link_json};
 use crate::models::*;
@@ -91,7 +92,7 @@ pub async fn collection_items(
             has_rtree,
         )
     });
-    let (features, total_count) = match read.await {
+    let (mut features, total_count) = match read.await {
         Ok(Ok(features)) => features,
         Ok(Err(e)) => return Err(ApiError::storage(format!("{e:#}"))),
         Err(e) => return Err(ApiError::storage(e)),
@@ -103,8 +104,8 @@ pub async fn collection_items(
 
     match format.as_str() {
         "cjseq" => {
-            // Generate CityJSONSeq format
-            let metadata = state.fcb_metadata.cityjson_header()?;
+            // Generate CityJSONSeq format with a response-local transform
+            let metadata = rebase_response(&state.fcb_metadata.cityjson, &mut features);
 
             let mut output = String::new();
             // First line: metadata
@@ -229,9 +230,10 @@ pub async fn collection_items(
                 number_matched,
                 number_returned,
             );
+            let metadata = rebase_response(&state.fcb_metadata.cityjson, &mut features);
             let response = FeatureCollection {
                 r#type: Type::FeatureCollection,
-                metadata: state.fcb_metadata.cityjson.clone(),
+                metadata,
                 features: features
                     .into_iter()
                     .map(serde_json::to_value)
@@ -268,7 +270,7 @@ pub async fn collection_item_by_id(
     }
     let path = state.fcb_url.clone();
     let id = item_id.clone();
-    let feature =
+    let mut feature =
         tokio::task::spawn_blocking(move || fetch_feature_by_id(open_reader(&path)?, &id))
             .await
             .map_err(ApiError::storage)?
@@ -281,8 +283,12 @@ pub async fn collection_item_by_id(
         query.crs.as_deref(),
     );
     let id = feature.id.clone();
+    let metadata = rebase_response(
+        &state.fcb_metadata.cityjson,
+        std::slice::from_mut(&mut feature),
+    );
     Ok(Json(FeatureCityJson {
-        metadata: state.fcb_metadata.cityjson.clone(),
+        metadata,
         feature: Some(
             serde_json::to_value(feature).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         ),
